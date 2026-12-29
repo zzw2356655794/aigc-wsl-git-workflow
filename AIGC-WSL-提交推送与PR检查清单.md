@@ -260,16 +260,77 @@ current_branch=$(git branch --show-current)
 if [[ -n "$base_branch" && -n "$current_branch" &&
       "$current_branch" != "$base_branch" && "$current_branch" != main ]] &&
    [[ -z "$(git status --porcelain)" ]]; then
-  node ./node_modules/@fantasticit/sumi/dist/bin.js gate --preflight &&
-    git push -u origin HEAD
+  node ./node_modules/@fantasticit/sumi/dist/bin.js gate --preflight
 else
   printf '%s\n' '请先核对任务分支、目标分支和未提交改动，当前未推送。'
 fi
 ```
 
-正式 `pre-push` 门禁按同 head、base、档位复用成功回执，或在临时独立检出中执行检查。临时检出的准备命令保持 `pnpm install --frozen-lockfile --prefer-offline`，它按锁文件建立自己的 `node_modules`，复用同一 WSL 用户的 pnpm store（已核实为 `/home/loopbranch/.local/share/pnpm/store/v10`），仅联网补齐缺失包。
+### 读完预检输出再启动推送
+
+预检放行后，记录回执编号和输出中的「推送时会在检出中重跑实时复核步骤」。若列出 `aigc/vitest-affected`，工作区检查通过以后仍要给正式钩子的受影响测试留时间。预检尚未放行时，按它给出的原命令处理，保留原参数和标签。
+
+在已核对的同一 WSL shell 中启动正常推送：
+
+```bash
+git push -u origin HEAD
+```
+
+正式 `pre-push` 按提交树、基准、档位、执行计划和安装状态判断是否复用回执。钩子按实时复核清单现场执行相应步骤。若回执无法复用，钩子会在独立检出中执行适用的门禁。临时检出的准备命令保持 `pnpm install --frozen-lockfile --prefer-offline`，它按锁文件建立自己的 `node_modules`，复用同一 WSL 用户的 pnpm store（已核实为 `/home/loopbranch/.local/share/pnpm/store/v10`），仅联网补齐缺失包。
 
 需要数据库或 Redis 的受影响集成测试，复用 WSL 中已启动并明确传入本轮门禁的测试 PostgreSQL 实例和 Redis Cluster。临时检出不会自动查找、启动或重建这两项服务。各测试夹具按需在同一实例内创建隔离的临时数据库，在共用集群中使用独立 Redis 键前缀和测试数据，结束后按夹具规则清理这些临时资源。
+
+### 提前核对工具入口
+
+在等待耗时检查前，从实际运行门禁的 WSL 用户和 Bash 环境记录以下只读信息。工作区检查、预检和推送优先沿用同一套 `PATH`、Node 和 pnpm 入口。预期使用隔离 Node 时，先在这个 shell 中确认入口已生效。
+
+```bash
+inspect_gate_tools() (
+  cd -- "$1" || exit
+  git rev-parse --show-toplevel HEAD
+  sha256sum pnpm-lock.yaml
+  printf 'PATH=%s\n' "$PATH"
+
+  local tool tool_path
+  for tool in node pnpm ffmpeg ffprobe; do
+    tool_path=$(type -P "$tool") || {
+      printf '%s 未在 PATH 中找到\n' "$tool"
+      continue
+    }
+    printf '%s: %s -> ' "$tool" "$tool_path"
+    readlink -f -- "$tool_path"
+  done
+
+  if type -P node >/dev/null; then
+    node -p 'process.execPath + " " + process.version'
+  fi
+  if type -P pnpm >/dev/null; then
+    pnpm --version
+  fi
+  local sumi_entry=node_modules/@fantasticit/sumi/dist/bin.js
+  if [[ -f "$sumi_entry" ]]; then
+    readlink -f -- "$sumi_entry"
+  else
+    printf '%s 未安装\n' "$sumi_entry"
+  fi
+)
+
+inspect_gate_tools "$PWD"
+# 若钩子日志已给出对应的保留检出，并确认该检出已准备好：
+# inspect_gate_tools "$gate_worktree"
+```
+
+临时检出路径以 Sumi 日志为准。确认对应的提交和依赖已准备好，再在该检出执行探查。按同一工具分别比较入口、链接目标、版本和锁文件，结合钩子准备日志判断工作区和独立检出的安装差异。Sumi 在两棵树中的绝对路径通常不同，可比较各自检出内的相对入口和实际依赖版本。若钩子进程使用不同的 `PATH`，以实际钩子日志及运行环境为准。只记录上述工具所需信息，避免导出整个进程环境。临时检出尚未出现时，提前核对工作区和启动环境即可，无需为探查另起检查。
+
+钩子若报「安装状态不同：工具解析或入口」，保留工作区通过回执、正式推送日志和钩子指定的检出。对照两侧，定位是入口或 shim、工具版本还是依赖安装的问题，再修正启动环境或按锁文件补齐安装。只有通用提示时保留原因未定位，避免猜测具体工具或为修复记录而重跑工作区。已在正式钩子中执行的复核，直接查该轮回执和进度。
+
+### 估算正式推送耗时
+
+- 临时检出复用了工作区回执时，按预检清单估算准备时间和现场复核。清单含 Vitest 时，按本轮选中文件、预计实跑比例、耗时较长的浏览器集成文件和需运行的规则自检估算。
+- 尚未验证复用时，同时给出「只跑实时复核」和「独立检出冷跑适用 runtime」两个区间。冷跑参考同工具链、相近用例范围的实跑耗时，包含临时检出准备、依赖安装、可能的定向复跑和剩余自检。运行中用 `selection.json`、`progress.json` 和 `result.json` 更新估计。只有对应步骤实际出现时才把它计入剩余时间。
+- 用 GitHub 分支的提交确认推送完成。创建 PR 和发布报告单独计时，以当前 PR head 的报告回读为准。
+
+**2026-12-29 · 1228 高保真案例。** 预检放行时已列出 Vitest 等实时复核步骤。正式钩子随后因「安装状态不同：工具解析或入口」未复用工作区回执，在独立检出实跑 37 个受影响文件。此前同范围的工作区 Vitest 实跑 21 个并复用 16 个，同类选测规则自检约 12 分钟。该耗时只用于说明如何分段估算，具体工具差异当时尚未定位。
 
 ## 7. 创建或更新 PR，发布并回读报告
 
